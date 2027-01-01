@@ -129,8 +129,13 @@ class TranslationSessionManager {
 
     const session = this.getSession(sessionId);
 
-    const config = {
-      geminiApiKey: process.env.GEMINI_API_KEY!,
+   const config = {
+      geminiApiKey:
+        process.env.GEMINI_API_KEY_1 ||
+        process.env.GEMINI_API_KEY_2 ||
+        process.env.GEMINI_API_KEY_3 ||
+        process.env.GEMINI_API_KEY ||
+        "",
       livekitUrl: process.env.LIVEKIT_URL || "ws://localhost:7880",
       livekitApiKey: process.env.LIVEKIT_API_KEY!,
       livekitApiSecret: process.env.LIVEKIT_API_SECRET!,

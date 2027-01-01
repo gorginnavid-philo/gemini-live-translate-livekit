@@ -1,28 +1,9 @@
 /**
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-/**
- * TranslationBridge: Connects a LiveKit room to a Gemini Live API WebSocket
- * for real-time audio translation.
- *
- * Each bridge instance:
- * 1. Joins the LiveKit room as a bot participant (e.g., "translator-es")
- * 2. Subscribes to the organizer's audio track
- * 3. Pipes PCM audio frames to Gemini Live API via WebSocket
- * 4. Receives translated audio back and publishes it as a new track
+ * TranslationBridge (Modified for Bilingual Text-Only Conference Subtitling):
+ * - Reads domain glossary from src/lib/context.txt
+ * - Rotates across GEMINI_API_KEY_1..3 every 5 minutes (300s) without resumptionHandle
+ * - Outputs TEXT only (no AUDIO tokens consumed, no echo)
+ * - Auto-detects French <-> English and keeps publishTranscriptionText intact
  */
 
 import {
@@ -40,8 +21,41 @@ import {
   AudioStream,
 } from "@livekit/rtc-node";
 import WebSocket from "ws";
+import fs from "fs";
+import path from "path";
 
 export type BridgeStatus = "starting" | "active" | "error" | "closed";
+
+// Load domain context once at module load
+function loadDomainContext(): string {
+  try {
+    const contextPath = path.join(process.cwd(), "src", "lib", "context.txt");
+    if (fs.existsSync(contextPath)) {
+      return fs.readFileSync(contextPath, "utf-8").trim();
+    }
+  } catch (err) {
+    console.warn("[TranslationBridge] Failed to read src/lib/context.txt:", err);
+  }
+  return "";
+}
+
+const DOMAIN_CONTEXT = loadDomainContext();
+
+// Collect up to 3 rotating API keys from environment variables
+function getApiKeys(fallbackKey?: string): string[] {
+  const keys = [
+    process.env.GEMINI_API_KEY_1,
+    process.env.GEMINI_API_KEY_2,
+    process.env.GEMINI_API_KEY_3,
+    fallbackKey,
+    process.env.GEMINI_API_KEY,
+  ]
+    .map((k) => k?.trim())
+    .filter((k): k is string => Boolean(k && k.length > 0));
+
+  // Deduplicate while preserving order
+  return Array.from(new Set(keys));
+}
 
 export class TranslationBridge {
   private room: Room | null = null;
@@ -57,6 +71,7 @@ export class TranslationBridge {
   private stopping: boolean = false;
   private pendingInterimText: string = "";
   private interimTimeout: NodeJS.Timeout | null = null;
+  private resetTimer: NodeJS.Timeout | null = null;
 
   public readonly targetLanguage: string;
   public readonly sessionId: string;
@@ -66,21 +81,22 @@ export class TranslationBridge {
   public onStop?: () => void;
 
   // Gemini Live API config
-  private readonly geminiApiKey: string;
+  private readonly apiKeys: string[];
+  private currentKeyIndex: number = 0;
   private readonly geminiModel: string = "gemini-3.5-live-translate-preview";
-  private readonly sampleRate: number = 24000; // Gemini outputs 24kHz
-  private readonly inputSampleRate: number = 48000; // LiveKit default
+  private readonly sampleRate: number = 24000;
+  private readonly inputSampleRate: number = 48000;
   private readonly channels: number = 1;
+  private readonly sessionResetIntervalMs: number = 300_000; // 5 minutes
 
-    // LiveKit config
+  // LiveKit config
   private readonly livekitUrl: string;
   private readonly livekitApiKey: string;
   private readonly livekitApiSecret: string;
-  public readonly systemInstruction?: string;
+  public readonly systemInstruction: string;
 
   private geminiSetupComplete: boolean = false;
   private organizerIdentity: string;
-  private lastAudioFrameTime: number = 0;
   private captureChain: Promise<void> = Promise.resolve();
 
   constructor(
@@ -88,7 +104,7 @@ export class TranslationBridge {
     targetLanguage: string,
     organizerIdentity: string,
     config: {
-      geminiApiKey: string;
+      geminiApiKey?: string;
       livekitUrl: string;
       livekitApiKey: string;
       livekitApiSecret: string;
@@ -99,31 +115,82 @@ export class TranslationBridge {
     this.targetLanguage = targetLanguage;
     this.organizerIdentity = organizerIdentity;
     this.identity = `translator-${targetLanguage}`;
-    this.geminiApiKey = config.geminiApiKey;
+    this.apiKeys = getApiKeys(config.geminiApiKey);
     this.livekitUrl = config.livekitUrl;
     this.livekitApiKey = config.livekitApiKey;
     this.livekitApiSecret = config.livekitApiSecret;
-    this.systemInstruction = config.systemInstruction;
+
+    const baseInstruction = [
+      "You are a real-time simultaneous conference interpreter generating live text subtitles.",
+      "Rules:",
+      "- Automatically detect the spoken language.",
+      "- If the speaker speaks French, output ONLY the English translation.",
+      "- If the speaker speaks English, output ONLY the French translation.",
+      "- Output concise, accurate, natural live subtitles. Do NOT add explanations, notes, or conversational filler.",
+      "- Maintain consistency for recurring terms, definitions, and book titles.",
+      config.systemInstruction ? `\nAdditional instructions:\n${config.systemInstruction}` : "",
+      DOMAIN_CONTEXT ? `\nGLOSSARY & CONTEXT:\n${DOMAIN_CONTEXT}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+
+    this.systemInstruction = baseInstruction;
+
+    if (this.apiKeys.length === 0) {
+      throw new Error(
+        "No Gemini API keys found. Set GEMINI_API_KEY_1..3 in .env.local."
+      );
+    }
+  }
+
+  private getActiveApiKey(): string {
+    return this.apiKeys[this.currentKeyIndex % this.apiKeys.length];
+  }
+
+  private rotateApiKey(): string {
+    this.currentKeyIndex = (this.currentKeyIndex + 1) % this.apiKeys.length;
+    const key = this.getActiveApiKey();
+    console.log(
+      `[TranslationBridge:${this.targetLanguage}] Rotated to API key #${this.currentKeyIndex + 1}/${this.apiKeys.length}`
+    );
+    return key;
+  }
+
+  private scheduleSessionReset(): void {
+    if (this.resetTimer) {
+      clearTimeout(this.resetTimer);
+    }
+    this.resetTimer = setTimeout(() => {
+      if (this.status !== "active" || this.stopping) return;
+      console.log(
+        `[TranslationBridge:${this.targetLanguage}] 5-minute reset triggered: wiping resumptionHandle & rotating API key.`
+      );
+      this.resumptionHandle = null; // Clear context tokens to stay under 20k TPM
+      this.rotateApiKey();
+      this.reconnectGemini(false).catch((err) => {
+        console.error(
+          `[TranslationBridge:${this.targetLanguage}] Error during scheduled reset:`,
+          err
+        );
+      });
+    }, this.sessionResetIntervalMs);
   }
 
   async start(): Promise<void> {
     console.log(
-      `[TranslationBridge:${this.targetLanguage}] Starting bridge for session ${this.sessionId}`
+      `[TranslationBridge:${this.targetLanguage}] Starting bridge for session ${this.sessionId} (keys loaded: ${this.apiKeys.length})`
     );
 
     try {
-      // 1. Generate token and join LiveKit room
       await this.joinLiveKitRoom();
-
-      // 2. Connect to Gemini Live API
       await this.connectGemini();
-
-      // 3. Subscribe to organizer's audio and wire up the pipeline
       await this.subscribeToOrganizer();
 
       this.status = "active";
+      this.scheduleSessionReset();
       console.log(
-        `[TranslationBridge:${this.targetLanguage}] Bridge is active`
+        `[TranslationBridge:${this.targetLanguage}] Bridge is active (text-only bilingual mode)`
       );
     } catch (error) {
       console.error(
@@ -143,6 +210,10 @@ export class TranslationBridge {
     );
     this.status = "closed";
 
+    if (this.resetTimer) {
+      clearTimeout(this.resetTimer);
+      this.resetTimer = null;
+    }
     if (this.interimTimeout) {
       clearTimeout(this.interimTimeout);
       this.interimTimeout = null;
@@ -150,6 +221,7 @@ export class TranslationBridge {
     this.pendingInterimText = "";
 
     if (this.geminiWs) {
+      this.geminiWs.removeAllListeners();
       this.geminiWs.close();
       this.geminiWs = null;
     }
@@ -169,7 +241,6 @@ export class TranslationBridge {
   }
 
   private async joinLiveKitRoom(): Promise<void> {
-    // Generate a token for the bot participant using the server SDK
     const { AccessToken } = await import("livekit-server-sdk");
 
     const at = new AccessToken(this.livekitApiKey, this.livekitApiSecret, {
@@ -185,8 +256,6 @@ export class TranslationBridge {
     });
 
     const token = await at.toJwt();
-
-    // Create and connect to the room
     this.room = new Room();
 
     this.room.on(RoomEvent.Disconnected, () => {
@@ -222,8 +291,7 @@ export class TranslationBridge {
       `[TranslationBridge:${this.targetLanguage}] Joined room as ${this.identity}`
     );
 
-    // Create an AudioSource to publish translated audio
-    // Gemini outputs 24kHz mono PCM
+    // Keep silent track published for compatibility with UI components expecting it
     this.audioSource = new AudioSource(this.sampleRate, this.channels);
     this.localTrack = LocalAudioTrack.createAudioTrack(
       `translated-audio-${this.targetLanguage}`,
@@ -238,7 +306,6 @@ export class TranslationBridge {
       publishOptions
     );
 
-    // Save published track SID for transcription
     const pubs = this.room.localParticipant!.trackPublications;
     for (const [, pub] of pubs) {
       if (pub.track === this.localTrack) {
@@ -246,31 +313,24 @@ export class TranslationBridge {
         break;
       }
     }
-
-    console.log(
-      `[TranslationBridge:${this.targetLanguage}] Published translated audio track (sid: ${this.publishedTrackSid || 'pending'})`
-    );
   }
 
   private async connectGemini(): Promise<void> {
-    const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${this.geminiApiKey}`;
+    const activeKey = this.getActiveApiKey();
+    const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${activeKey}`;
 
     return new Promise<void>((resolve, reject) => {
       this.geminiWs = new WebSocket(wsUrl);
 
       this.geminiWs.on("open", () => {
         console.log(
-          `[TranslationBridge:${this.targetLanguage}] Gemini WebSocket connected`
+          `[TranslationBridge:${this.targetLanguage}] Gemini WebSocket connected (key #${this.currentKeyIndex + 1})`
         );
-        this.sendGeminiSetup();
+        this.sendGeminiSetup(this.geminiWs!, false);
       });
 
       this.geminiWs.on("message", (data: WebSocket.Data) => {
         this.handleGeminiMessage(data);
-        if (!this.geminiSetupComplete) {
-          // Wait for setup complete message
-          // resolve will be called in handleGeminiMessage
-        }
       });
 
       this.geminiWs.on("error", (error) => {
@@ -290,18 +350,17 @@ export class TranslationBridge {
           { code, reason: reasonStr }
         );
         if (!this.geminiSetupComplete) {
-          reject(new Error(`Gemini WebSocket closed before setup: code=${code} reason=${reasonStr}`));
-        } else if (this.status === "active") {
-          // Auto-reconnect on GoAway or unexpected closure
-          console.log(
-            `[TranslationBridge:${this.targetLanguage}] Reconnecting Gemini WebSocket...`
+          reject(
+            new Error(
+              `Gemini WebSocket closed before setup: code=${code} reason=${reasonStr}`
+            )
           );
+        } else if (this.status === "active") {
           this.geminiSetupComplete = false;
-          this.reconnectGemini();
+          this.reconnectGemini(true);
         }
       });
 
-      // Store resolve for use when setup complete arrives
       const checkSetup = setInterval(() => {
         if (this.geminiSetupComplete) {
           clearInterval(checkSetup);
@@ -309,7 +368,6 @@ export class TranslationBridge {
         }
       }, 100);
 
-      // Timeout after 15 seconds
       setTimeout(() => {
         if (!this.geminiSetupComplete) {
           clearInterval(checkSetup);
@@ -319,33 +377,24 @@ export class TranslationBridge {
     });
   }
 
-  /**
-   * Reconnect the Gemini WebSocket after a GoAway or unexpected closure.
-   * Reuses the existing LiveKit room + audio pipeline.
-   */
-  private async reconnectGemini(): Promise<void> {
-    if (this.isReconnecting) {
-      console.log(
-        `[TranslationBridge:${this.targetLanguage}] Reconnection already in progress. Skipping duplicate request.`
-      );
+  private async reconnectGemini(useResumption: boolean = false): Promise<void> {
+    if (this.isReconnecting || this.stopping) {
       return;
     }
     this.isReconnecting = true;
 
     try {
-      const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${this.geminiApiKey}`;
+      const activeKey = this.getActiveApiKey();
+      const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${activeKey}`;
       console.log(
-        `[TranslationBridge:${this.targetLanguage}] Reconnecting Gemini WebSocket with handle: ${this.resumptionHandle || "none"}...`
+        `[TranslationBridge:${this.targetLanguage}] Reconnecting Gemini WebSocket (key #${this.currentKeyIndex + 1}, useResumption=${useResumption})...`
       );
 
       const nextWs = new WebSocket(wsUrl);
       let nextSetupComplete = false;
 
       nextWs.on("open", () => {
-        console.log(
-          `[TranslationBridge:${this.targetLanguage}] Gemini reconnect WebSocket opened`
-        );
-        this.sendGeminiSetup(nextWs);
+        this.sendGeminiSetup(nextWs, useResumption);
       });
 
       nextWs.on("message", (data: WebSocket.Data) => {
@@ -354,7 +403,7 @@ export class TranslationBridge {
             const msg = JSON.parse(data.toString());
             if (msg.setupComplete) {
               console.log(
-                `[TranslationBridge:${this.targetLanguage}] Gemini reconnect setup complete`
+                `[TranslationBridge:${this.targetLanguage}] Gemini reconnect setup complete (key #${this.currentKeyIndex + 1})`
               );
               nextSetupComplete = true;
               this.geminiSetupComplete = true;
@@ -364,12 +413,12 @@ export class TranslationBridge {
               this.isReconnecting = false;
 
               if (oldWs) {
-                console.log(
-                  `[TranslationBridge:${this.targetLanguage}] Gracefully closing old Gemini WebSocket`
-                );
                 oldWs.removeAllListeners();
                 oldWs.close();
               }
+
+              // Reschedule next 5-minute rotation
+              this.scheduleSessionReset();
               return;
             }
           }
@@ -399,16 +448,13 @@ export class TranslationBridge {
         if (this.geminiWs === nextWs) {
           this.geminiSetupComplete = false;
           if (this.status === "active") {
-            setTimeout(() => {
-              this.reconnectGemini();
-            }, 1000);
+            setTimeout(() => this.reconnectGemini(false), 1000);
           }
         } else {
           this.isReconnecting = false;
-          if (this.status === "active") {
-            setTimeout(() => {
-              this.reconnectGemini();
-            }, 2000);
+          if (this.status === "active" && !nextSetupComplete) {
+            this.rotateApiKey();
+            setTimeout(() => this.reconnectGemini(false), 2000);
           }
         }
       });
@@ -419,46 +465,38 @@ export class TranslationBridge {
       );
       this.isReconnecting = false;
       if (this.status === "active") {
-        setTimeout(() => {
-          this.reconnectGemini();
-        }, 5000);
+        setTimeout(() => this.reconnectGemini(false), 5000);
       }
     }
   }
 
-  private sendGeminiSetup(ws: WebSocket = this.geminiWs!): void {
+  private sendGeminiSetup(
+    ws: WebSocket = this.geminiWs!,
+    useResumption: boolean = false
+  ): void {
     const setupMessage = {
       setup: {
         model: `models/${this.geminiModel}`,
-        outputAudioTranscription: {},
-        ...(this.systemInstruction
-          ? {
-              systemInstruction: {
-                parts: [{ text: this.systemInstruction }],
-              },
-            }
-          : {}),
+        systemInstruction: {
+          parts: [{ text: this.systemInstruction }],
+        },
         generationConfig: {
-          responseModalities: ["AUDIO"],
-          translationConfig: {
-            targetLanguageCode: this.targetLanguage,
-            echoTargetLanguage: true,
-          },
+          responseModalities: ["TEXT"], // Text-only: no audio tokens, no echo
         },
         realtimeInputConfig: {
           automaticActivityDetection: {
             disabled: false,
           },
         },
-        sessionResumption: this.resumptionHandle
-          ? { handle: this.resumptionHandle }
-          : {},
+        sessionResumption:
+          useResumption && this.resumptionHandle
+            ? { handle: this.resumptionHandle }
+            : {},
       },
     };
 
     console.log(
-      `[TranslationBridge:${this.targetLanguage}] Sending Gemini setup (resuming: ${!!this.resumptionHandle}):`,
-      JSON.stringify(setupMessage, null, 2)
+      `[TranslationBridge:${this.targetLanguage}] Sending Gemini setup (text-only, key #${this.currentKeyIndex + 1}, resuming=${useResumption && !!this.resumptionHandle})`
     );
 
     ws.send(JSON.stringify(setupMessage));
@@ -468,15 +506,6 @@ export class TranslationBridge {
     try {
       const message = JSON.parse(data.toString());
 
-      // Log all messages before setup is complete for debugging
-      if (!this.geminiSetupComplete) {
-        console.log(
-          `[TranslationBridge:${this.targetLanguage}] Gemini message (pre-setup):`,
-          JSON.stringify(message).slice(0, 500)
-        );
-      }
-
-      // Handle setup complete
       if (message.setupComplete) {
         console.log(
           `[TranslationBridge:${this.targetLanguage}] Gemini setup complete`
@@ -485,7 +514,6 @@ export class TranslationBridge {
         return;
       }
 
-      // Handle session resumption update
       if (message.sessionResumptionUpdate) {
         const update = message.sessionResumptionUpdate;
         if (update.resumable && update.newHandle) {
@@ -493,12 +521,13 @@ export class TranslationBridge {
         }
       }
 
-      // Handle GoAway message
       if (message.goAway) {
         console.log(
-          `[TranslationBridge:${this.targetLanguage}] Received goAway message from Gemini. Time left: ${message.goAway.timeLeft || "unknown"}. Initiating graceful session resumption...`
+          `[TranslationBridge:${this.targetLanguage}] Received goAway. Rotating key & reconnecting without old context...`
         );
-        this.reconnectGemini().catch((err) => {
+        this.resumptionHandle = null;
+        this.rotateApiKey();
+        this.reconnectGemini(false).catch((err) => {
           console.error(
             `[TranslationBridge:${this.targetLanguage}] Error during goAway reconnection:`,
             err
@@ -506,48 +535,44 @@ export class TranslationBridge {
         });
       }
 
-      // Handle audio response
       const serverContent = message?.serverContent;
       const parts = serverContent?.modelTurn?.parts;
 
+      // Handle text response directly from modelTurn.parts (Text-Only mode)
+      let extractedText = "";
       if (parts?.length) {
         for (const part of parts) {
-          if (part.inlineData?.data) {
-            this.framesReceivedFromGemini++;
-            if (this.framesReceivedFromGemini <= 3 || this.framesReceivedFromGemini % 100 === 0) {
-              console.log(
-                `[TranslationBridge:${this.targetLanguage}] Received audio frame #${this.framesReceivedFromGemini} from Gemini (${part.inlineData.data.length} bytes base64)`
-              );
-            }
-            // Queue frame for sequential capture (avoid promise pile-up)
-            this.queueAudioFrame(part.inlineData.data);
+          if (part.text) {
+            extractedText += part.text;
           }
+          // Ignore inlineData audio in text-only mode to prevent echo
         }
       }
 
-      // Handle output transcription (separate field from modelTurn)
-      if (serverContent?.outputTranscription?.text) {
-        const text = serverContent.outputTranscription.text;
-        const isInterim = !serverContent.turnComplete;
+      // Fallback if server sends outputTranscription instead
+      if (!extractedText && serverContent?.outputTranscription?.text) {
+        extractedText = serverContent.outputTranscription.text;
+      }
 
+      if (extractedText) {
+        const isInterim = !serverContent.turnComplete;
         if (isInterim) {
-          this.handleInterimTranscription(text);
+          this.handleInterimTranscription(extractedText);
         } else {
           if (this.interimTimeout) {
             clearTimeout(this.interimTimeout);
             this.interimTimeout = null;
           }
-          const finalText = this.pendingInterimText + text;
+          const finalText = this.pendingInterimText + extractedText;
           this.pendingInterimText = "";
           console.log(
-            `[TranslationBridge:${this.targetLanguage}] Final Transcription:`,
-            finalText.slice(0, 100)
+            `[TranslationBridge:${this.targetLanguage}] Final Subtitle:`,
+            finalText.slice(0, 120)
           );
           this.publishTranscriptionText(finalText, false);
         }
       }
 
-      // If turn is complete, flush remaining interim buffer and advance the segment id
       if (serverContent?.turnComplete) {
         if (this.interimTimeout) {
           clearTimeout(this.interimTimeout);
@@ -567,59 +592,10 @@ export class TranslationBridge {
     }
   }
 
-  /**
-   * Queue an audio frame for sequential capture.
-   * Chains each captureFrame call to avoid promise pile-up.
-   */
-  private queueAudioFrame(base64Audio: string): void {
-    this.captureChain = this.captureChain.then(() =>
-      this.publishTranslatedAudio(base64Audio)
-    );
-  }
-
-  private async publishTranslatedAudio(base64Audio: string): Promise<void> {
-    if (!this.audioSource || this.status === "closed") return;
-
-    try {
-      const pcmBuffer = Buffer.from(base64Audio, "base64");
-      const int16 = new Int16Array(
-        pcmBuffer.buffer,
-        pcmBuffer.byteOffset,
-        pcmBuffer.byteLength / 2
-      );
-
-      const frame = new AudioFrame(int16, this.sampleRate, this.channels, int16.length);
-      await this.audioSource.captureFrame(frame);
-
-      const now = Date.now();
-      if (this.lastAudioFrameTime && now - this.lastAudioFrameTime > 2000) {
-        console.log(
-          `[TranslationBridge:${this.targetLanguage}] Audio resumed after ${now - this.lastAudioFrameTime}ms gap (frame #${this.framesReceivedFromGemini})`
-        );
-      }
-      this.lastAudioFrameTime = now;
-    } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (msg.includes("InvalidState") || msg.includes("closed")) {
-        console.warn(
-          `[TranslationBridge:${this.targetLanguage}] AudioSource closed — stopping capture`
-        );
-        this.audioSource = null;
-      } else {
-        console.error(
-          `[TranslationBridge:${this.targetLanguage}] Error capturing audio frame:`,
-          error
-        );
-      }
-    }
-  }
-
   private async subscribeToOrganizer(): Promise<void> {
     if (!this.room) return;
 
-    // Find the organizer participant and subscribe to their audio
     const participants = this.room.remoteParticipants;
-
     for (const [, participant] of participants) {
       if (participant.identity === this.organizerIdentity) {
         this.subscribeToParticipantAudio(participant);
@@ -627,12 +603,10 @@ export class TranslationBridge {
       }
     }
 
-    // If organizer hasn't joined yet, wait for them
     console.log(
       `[TranslationBridge:${this.targetLanguage}] Waiting for organizer ${this.organizerIdentity}...`
     );
 
-    // Listen for the organizer to publish their track
     this.room.on(
       RoomEvent.TrackPublished,
       (
@@ -648,7 +622,6 @@ export class TranslationBridge {
       }
     );
 
-    // Once subscribed, pipe to Gemini
     this.room.on(
       RoomEvent.TrackSubscribed,
       (
@@ -666,20 +639,13 @@ export class TranslationBridge {
     );
   }
 
-  /**
-   * Manually subscribe to a participant's audio track (needed when autoSubscribe is off).
-   */
-  private subscribeToParticipantAudio(
-    participant: RemoteParticipant
-  ): void {
+  private subscribeToParticipantAudio(participant: RemoteParticipant): void {
     for (const [, publication] of participant.trackPublications) {
       if (publication.kind === TrackKind.KIND_AUDIO) {
-        // Manually subscribe — this triggers TrackSubscribed event
         publication.setSubscribed(true);
       }
     }
 
-    // Also listen for TrackSubscribed to pipe to Gemini
     this.room!.on(
       RoomEvent.TrackSubscribed,
       (
@@ -708,7 +674,6 @@ export class TranslationBridge {
       frameSizeMs: 100,
     });
 
-    // Process frames as they arrive via ReadableStream reader
     const reader = audioStream.getReader();
     const readLoop = async () => {
       while (true) {
@@ -736,15 +701,18 @@ export class TranslationBridge {
     }
 
     try {
-      // Convert AudioFrame's Int16Array data to base64
       const int16Data = frame.data;
-      const buffer = Buffer.from(int16Data.buffer, int16Data.byteOffset, int16Data.byteLength);
+      const buffer = Buffer.from(
+        int16Data.buffer,
+        int16Data.byteOffset,
+        int16Data.byteLength
+      );
       const base64 = buffer.toString("base64");
 
       this.framesSentToGemini++;
       if (this.framesSentToGemini <= 3 || this.framesSentToGemini % 500 === 0) {
         console.log(
-          `[TranslationBridge:${this.targetLanguage}] Sent audio frame #${this.framesSentToGemini} to Gemini (${base64.length} bytes base64, ${int16Data.length} samples)`
+          `[TranslationBridge:${this.targetLanguage}] Sent audio frame #${this.framesSentToGemini} to Gemini`
         );
       }
 
@@ -772,7 +740,7 @@ export class TranslationBridge {
     if (!this.interimTimeout) {
       this.interimTimeout = setTimeout(() => {
         this.flushInterimTranscription();
-      }, 150); // Throttle interim text updates to 150ms
+      }, 150);
     }
   }
 
@@ -784,16 +752,22 @@ export class TranslationBridge {
     }
   }
 
-  private async publishTranscriptionText(text: string, interim: boolean): Promise<void> {
+  private async publishTranscriptionText(
+    text: string,
+    interim: boolean
+  ): Promise<void> {
     if (!this.room || !this.room.localParticipant) return;
 
     try {
-      // Find all remote participants who have set their 'language' attribute to this.targetLanguage
-      const destinationIdentities = Array.from(this.room.remoteParticipants.values())
+      // Broadcast to all participants listening to this bridge's language OR all if none explicitly filtered
+      const allRemote = Array.from(this.room.remoteParticipants.values());
+      const matched = allRemote
         .filter((p) => p.attributes?.language === this.targetLanguage)
         .map((p) => p.identity);
 
-      // If no one is listening to this language, skip publishing to save bandwidth
+      const destinationIdentities =
+        matched.length > 0 ? matched : allRemote.map((p) => p.identity);
+
       if (destinationIdentities.length === 0) {
         return;
       }
@@ -810,7 +784,7 @@ export class TranslationBridge {
       await this.room.localParticipant.publishData(
         new TextEncoder().encode(payload),
         {
-          reliable: !interim, // reliable only for final transcripts, lossy for interim
+          reliable: !interim,
           topic: "transcription",
           destination_identities: destinationIdentities,
         }

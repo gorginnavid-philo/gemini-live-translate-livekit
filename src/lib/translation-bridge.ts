@@ -320,7 +320,11 @@ export class TranslationBridge {
     const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${activeKey}`;
 
     return new Promise<void>((resolve, reject) => {
-      this.geminiWs = new WebSocket(wsUrl);
+      this.geminiWs = new WebSocket(wsUrl, {
+  headers: {
+    "x-goog-api-key": activeKey,
+  },
+});
 
       this.geminiWs.on("open", () => {
         console.log(
@@ -390,7 +394,11 @@ export class TranslationBridge {
         `[TranslationBridge:${this.targetLanguage}] Reconnecting Gemini WebSocket (key #${this.currentKeyIndex + 1}, useResumption=${useResumption})...`
       );
 
-      const nextWs = new WebSocket(wsUrl);
+      const nextWs = new WebSocket(wsUrl, {
+  headers: {
+    "x-goog-api-key": activeKey,
+  },
+});
       let nextSetupComplete = false;
 
       nextWs.on("open", () => {
